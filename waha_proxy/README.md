@@ -23,5 +23,15 @@ curl http://127.0.0.1:8012/waha_proxy/api/health
 pip install -r requirements.txt pytest; python -m pytest -q
 先用测试号码验证收发、手机发送同步、重启持久化、断线状态和首条广告消息。非官方接入有账号限制及协议变化风险。
 ## 现有 AI Agent 对接
-当前 Agent 旧网关发送协议 /internal/messages 和入站协议不同于本服务，暂不直接切换 WHATSAPP_GATEWAY_URL。下一阶段增加适配，特别是人工消息落库且不触发 AI、@lid 标识原样保存。保持 REVIEW_REQUIRED，先验证通信。
+与 logistics_ai_agent 的 feature/waha-proxy-v1 分支配套使用。新增兼容发送接口 POST /waha_proxy/api/internal/messages，原 Agent 发送客户端无需修改。
+Proxy 环境：
+- BUSINESS_WEBHOOK_URL=http://logistics-ai-agent:8000/logistics_ai_agent/api/internal/whatsapp/waha/events
+- BUSINESS_WEBHOOK_SECRET 与 Agent WHATSAPP_GATEWAY_INGRESS_TOKEN 相同（作为 Bearer，同时用于 HMAC）。
+- PROXY_API_KEY 与 Agent WHATSAPP_GATEWAY_TOKEN 相同。
+Agent 环境：
+- WHATSAPP_GATEWAY_URL=http://waha-proxy:8080/waha_proxy/api
+- WHATSAPP_GATEWAY_TOKEN、WHATSAPP_GATEWAY_INGRESS_TOKEN 按上述关系填写。
+两个容器必须加入同一共享网络 web（当前独立 compose 需额外网络覆盖配置，见 deploy/compose.network.yml）。
+保持 REVIEW_REQUIRED，先用测试号码验证；不要同时接收同一账号的 Meta 和 WAHA 回调。
+消息来源 source 为 customer/manual/api/unknown，SQLite observed 表保存消息ID、来源、request_id，发送成功按 provider message ID 关联。manual 表示没有匹配的 Proxy API 发送且没有未决请求，是推断而非设备级证明；未决请求可能造成 unknown。API 响应晚于回调时注册表最终可更新为 api，但已投递 unknown 事件尚无自动纠正机制。Agent 对已识别 API echo 不重复入库，人工/unknown 出站消息入库不触发 AI。LID 原样保留，不与手机号自动合并。
 参考 https://waha.devlike.pro/docs/how-to/events/ 及 https://waha.devlike.pro/docs/how-to/config/
