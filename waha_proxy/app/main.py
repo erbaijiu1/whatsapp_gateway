@@ -13,6 +13,7 @@ def env(name):
 def db():
     con = sqlite3.connect(os.environ.get("DELIVERY_DB", "/data/deliveries.sqlite3"))
     con.execute("CREATE TABLE IF NOT EXISTS sends (id TEXT PRIMARY KEY, digest TEXT NOT NULL, result TEXT)")
+    con.execute("CREATE TABLE IF NOT EXISTS observed (id TEXT PRIMARY KEY, source TEXT NOT NULL, request_id TEXT)")
     return con
 
 @asynccontextmanager
@@ -72,12 +73,29 @@ async def webhook(request: Request):
     try: event=normalize(json.loads(raw))
     except (ValueError, TypeError, AttributeError): raise HTTPException(400,"Invalid event")
     if event is None: return {"status":"ignored"}
+    if event["event"] in ("message.received", "message.sent"):
+        event["source"] = "customer"
+        if event["event"] == "message.sent":
+            event["source"] = "unknown"
+            for attempt in range(10):
+                with db() as con:
+                    rows=con.execute("SELECT id,result FROM sends").fetchall()
+                match=next((rid for rid,result in rows if result and json.loads(result).get("message_id")==event["message_id"]),None)
+                if match:
+                    event.update(source="api",request_id=match)
+                    break
+                if all(result is not None for _,result in rows):
+                    event["source"]="manual"
+                    break
+                await asyncio.sleep(0.3)
+        with db() as con:
+            con.execute("INSERT INTO observed VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET source=excluded.source,request_id=excluded.request_id WHERE observed.source != 'api'",(event["message_id"],event["source"],event.get("request_id")))
     body=json.dumps(event,ensure_ascii=False,separators=(",",":")).encode()
     signature=hmac.new(env("BUSINESS_WEBHOOK_SECRET").encode(),body,hashlib.sha256).hexdigest()
     async with httpx.AsyncClient(timeout=10) as client:
         for attempt in range(3):
             try:
-                r=await client.post(env("BUSINESS_WEBHOOK_URL"),content=body,headers={"Content-Type":"application/json","X-Proxy-Signature":signature})
+                r=await client.post(env("BUSINESS_WEBHOOK_URL"),content=body,headers={"Content-Type":"application/json","X-Proxy-Signature":signature,"Authorization":"Bearer "+env("BUSINESS_WEBHOOK_SECRET")})
                 r.raise_for_status()
                 return {"status":"forwarded"}
             except httpx.HTTPError:
@@ -102,8 +120,22 @@ async def send(req: Send):
     if not isinstance(result,dict) or not isinstance(result.get("id"),str):
         raise HTTPException(502,"Unknown send outcome")
     answer={"success":True,"request_id":req.request_id,"message_id":result["id"],"status":"submitted"}
-    with db() as con: con.execute("UPDATE sends SET result=? WHERE id=?",(json.dumps(answer),req.request_id))
+    with db() as con:
+        con.execute("UPDATE sends SET result=? WHERE id=?",(json.dumps(answer),req.request_id))
+        con.execute("INSERT INTO observed VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET source=excluded.source,request_id=excluded.request_id",(result["id"],"api",req.request_id))
     return answer
+
+class LegacySend(BaseModel):
+    message_id: str
+    account_code: str = "default"
+    recipient: str
+    content: str
+
+@app.post(PREFIX+"/internal/messages",dependencies=[Depends(authorize)])
+async def legacy_send(req: LegacySend):
+    chat=req.recipient if "@" in req.recipient else req.recipient+"@c.us"
+    result=await send(Send(request_id=req.message_id,account_code=req.account_code,chat_id=chat,content={"text":req.content}))
+    return {"status":"sent","message_id":result["message_id"]}
 
 @app.get(PREFIX+"/v1/sessions",dependencies=[Depends(authorize)])
 async def sessions():
