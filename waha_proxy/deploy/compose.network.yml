@@ -1,0 +1,9 @@
+services:
+  waha-proxy:
+    networks:
+      - waha-private
+      - web
+networks:
+  web:
+    external: true
+    name: ${SHARED_WEB_NETWORK:-web}
