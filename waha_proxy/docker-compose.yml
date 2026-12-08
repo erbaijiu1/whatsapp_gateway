@@ -1,0 +1,30 @@
+services:
+  waha:
+    image: devlikeapro/waha:latest
+    env_file: ../../envs/waha_proxy.env
+    environment:
+      WHATSAPP_HOOK_URL: http://waha-proxy:8080/waha_proxy/api/webhook/waha
+      WHATSAPP_HOOK_EVENTS: message.any,message.ack,session.status
+      WHATSAPP_HOOK_RETRIES_POLICY: linear
+      WHATSAPP_HOOK_RETRIES_DELAY_SECONDS: 5
+      WHATSAPP_HOOK_RETRIES_ATTEMPTS: 4
+    volumes:
+      - waha_sessions:/app/.sessions
+    ports:
+      - "127.0.0.1:3012:3000"
+    networks: [waha-private]
+    restart: unless-stopped
+  waha-proxy:
+    build: .
+    env_file: ../../envs/waha_proxy.env
+    volumes:
+      - proxy_data:/data
+    ports:
+      - "127.0.0.1:8012:8080"
+    networks: [waha-private]
+    restart: unless-stopped
+networks:
+  waha-private:
+volumes:
+  waha_sessions:
+  proxy_data:
