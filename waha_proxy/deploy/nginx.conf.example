@@ -1,0 +1,7 @@
+# Host nginx example; preserve full path. For container nginx use shared network and waha-proxy:8080.
+location /waha_proxy/ {
+    proxy_pass http://127.0.0.1:8012;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 40s;
+}
