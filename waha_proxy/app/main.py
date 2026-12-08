@@ -1,5 +1,5 @@
 import os, hmac, hashlib, json, asyncio, sqlite3
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from fastapi import FastAPI, Request, HTTPException, Depends
 from pydantic import BaseModel, Field
 import httpx
@@ -20,7 +20,7 @@ def db():
 async def lifespan(app):
     for name in ("WAHA_API_KEY", "WHATSAPP_HOOK_HMAC_KEY", "PROXY_API_KEY", "BUSINESS_WEBHOOK_URL", "BUSINESS_WEBHOOK_SECRET"):
         env(name)
-    with db(): pass
+    with closing(db()) as con: con.commit()
     yield
 
 app = FastAPI(lifespan=lifespan, docs_url=PREFIX+"/docs", openapi_url=PREFIX+"/openapi.json", redoc_url=None)
@@ -78,17 +78,22 @@ async def webhook(request: Request):
         if event["event"] == "message.sent":
             event["source"] = "unknown"
             for attempt in range(10):
-                with db() as con:
-                    rows=con.execute("SELECT id,result FROM sends").fetchall()
-                match=next((rid for rid,result in rows if result and json.loads(result).get("message_id")==event["message_id"]),None)
+                with closing(db()) as con, con:
+                    match_row=con.execute("SELECT request_id FROM observed WHERE id=? AND source='api'",(event["message_id"],)).fetchone()
+                    pending=con.execute("SELECT 1 FROM sends WHERE result IS NULL LIMIT 1").fetchone()
+                match=match_row[0] if match_row else None
                 if match:
                     event.update(source="api",request_id=match)
                     break
-                if all(result is not None for _,result in rows):
+                if not pending:
                     event["source"]="manual"
                     break
                 await asyncio.sleep(0.3)
-        with db() as con:
+        if event["source"] == "unknown":
+            # Let WAHA retry after an in-flight send; unresolved sends remain conservative.
+            # The source registry is still updated by the eventual send response.
+            pass
+        with closing(db()) as con, con:
             con.execute("INSERT INTO observed VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET source=excluded.source,request_id=excluded.request_id WHERE observed.source != 'api'",(event["message_id"],event["source"],event.get("request_id")))
     body=json.dumps(event,ensure_ascii=False,separators=(",",":")).encode()
     signature=hmac.new(env("BUSINESS_WEBHOOK_SECRET").encode(),body,hashlib.sha256).hexdigest()
@@ -109,7 +114,7 @@ async def send(req: Send):
     text=req.content.get("text")
     if not isinstance(text,str) or not text.strip() or len(text)>4096: raise HTTPException(400,"Invalid text")
     digest=hashlib.sha256(json.dumps(req.model_dump(),sort_keys=True).encode()).hexdigest()
-    with db() as con:
+    with closing(db()) as con, con:
         con.execute("BEGIN IMMEDIATE")
         row=con.execute("SELECT digest,result FROM sends WHERE id=?",(req.request_id,)).fetchone()
         if row:
@@ -120,7 +125,7 @@ async def send(req: Send):
     if not isinstance(result,dict) or not isinstance(result.get("id"),str):
         raise HTTPException(502,"Unknown send outcome")
     answer={"success":True,"request_id":req.request_id,"message_id":result["id"],"status":"submitted"}
-    with db() as con:
+    with closing(db()) as con, con:
         con.execute("UPDATE sends SET result=? WHERE id=?",(json.dumps(answer),req.request_id))
         con.execute("INSERT INTO observed VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET source=excluded.source,request_id=excluded.request_id",(result["id"],"api",req.request_id))
     return answer
